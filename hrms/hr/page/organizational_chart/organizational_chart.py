@@ -12,6 +12,8 @@ from frappe.utils import add_days, cint, escape_html, getdate
 from hrms.utils.holiday_list import get_holiday_list_ranges_for_employees, get_holidays_in_ranges_map
 
 PAGE = "organizational-chart"
+# Sentinel passed as `company` to request the cross-company view
+ALL_COMPANIES_KEY = "__all__"
 TEAM_PREVIEW_SIZE = 3
 SEARCH_LIMIT = 20
 SEARCH_TEXT_LIMIT = 140
@@ -36,7 +38,11 @@ NODE_FIELDS = [
 
 
 def check_access(company: str) -> set[str]:
-	"""Throw unless the user may see the chart of `company`. Returns every company they may see."""
+	"""Throw unless the user may see the chart of `company`. Returns every company they may see.
+
+	`company` may be ``ALL_COMPANIES_KEY`` to request a cross-company view; access is granted
+	when the user has at least one allowed company.
+	"""
 	# a page without roles is open to everyone, portal users included
 	if frappe.get_cached_value("User", frappe.session.user, "user_type") != "System User":
 		frappe.throw(_("You do not have access to the Organizational Chart"), frappe.PermissionError)
@@ -45,6 +51,12 @@ def check_access(company: str) -> set[str]:
 		frappe.throw(_("You do not have access to the Organizational Chart"), frappe.PermissionError)
 
 	companies = set(get_allowed_companies())
+
+	if company == ALL_COMPANIES_KEY:
+		if not companies:
+			frappe.throw(_("You do not have access to the Organizational Chart"), frappe.PermissionError)
+		return companies
+
 	if company not in companies:
 		frappe.throw(
 			_("You do not have access to the Organizational Chart of {0}").format(
@@ -92,19 +104,38 @@ def get_chart_context() -> dict:
 	if company not in companies:
 		company = companies[0] if companies else None
 
+	# prepend the sentinel when the user has access to more than one company so the
+	# Vue selector can render an "All Companies" option at the top
+	company_list = companies[:]
+	if len(companies) > 1:
+		company_list = [ALL_COMPANIES_KEY] + company_list
+
 	return {
-		"companies": companies,
+		"companies": company_list,
 		"company": company,
 		"employee": employee and employee.name,
 		# so the page can say why it is empty
 		"hidden_from_employees": not companies and not is_shown_to_all_employees(),
+		# let the front-end know the sentinel without hard-coding it
+		"all_companies_key": ALL_COMPANIES_KEY,
 	}
 
 
 @frappe.whitelist()
 def get_children(company: str, parent: str | None = None) -> list[dict]:
-	"""Direct reports of `parent`, or the top of the chart when no parent is given"""
+	"""Direct reports of `parent`, or the top of the chart when no parent is given.
+
+	When `company` is ``ALL_COMPANIES_KEY`` the chart spans every company the user may see,
+	with cross-company reporting lines preserved.
+	"""
 	companies = check_access(company)
+	if company != ALL_COMPANIES_KEY:
+		return _get_children_single(company, companies, parent)
+	return _get_children_all(companies, parent)
+
+
+def _get_children_single(company: str, companies: set[str], parent: str | None) -> list[dict]:
+	"""Original single-company root / direct-report resolution."""
 	if parent:
 		return get_nodes(company, companies, get_employees(company, {"reports_to": parent}))
 
@@ -120,9 +151,77 @@ def get_children(company: str, parent: str | None = None) -> list[dict]:
 	return get_nodes(company, companies, get_employees(company, {"name": ["in", roots]}))
 
 
+def _get_children_all(companies: set[str], parent: str | None) -> list[dict]:
+	"""Cross-company root / direct-report resolution.
+
+	Roots: employees whose manager is active in none of the allowed companies.
+	When a parent is given, its company determines which company context ``get_nodes`` uses
+	for leave-status and holiday-list lookups.
+	"""
+	if parent:
+		parent_company = frappe.db.get_value("Employee", parent, "company")
+		if not parent_company or parent_company not in companies:
+			return []
+
+		seen: set[str] = set()
+		reports: list[frappe._dict] = []
+		# gather direct reports from every allowed company (cross-company reporting lines)
+		for c in sorted(companies):
+			for emp in get_employees(c, {"reports_to": parent}):
+				if emp.name not in seen:
+					seen.add(emp.name)
+					reports.append(emp)
+
+		return get_nodes(parent_company, companies, reports)
+
+	# build a map of every active employee across all allowed companies
+	all_managers: dict[str, str | None] = {}
+	for c in sorted(companies):
+		for emp in get_employees(c, fields=["name", "reports_to"]):
+			all_managers[emp.name] = emp.reports_to
+
+	roots = [name for name, mgr in all_managers.items() if mgr not in all_managers]
+	if not roots:
+		return []
+
+	seen_roots: set[str] = set()
+	root_employees: list[frappe._dict] = []
+	for c in sorted(companies):
+		for emp in get_employees(c, {"name": ["in", roots]}):
+			if emp.name not in seen_roots:
+				seen_roots.add(emp.name)
+				root_employees.append(emp)
+
+	# use the first alphabetical company as the reference for leave / holiday lookups
+	primary = next(iter(sorted(companies)))
+	return get_nodes(primary, companies, root_employees)
+
+
 @frappe.whitelist()
 def get_all_nodes(company: str) -> list[dict]:
 	companies = check_access(company)
+
+	if company == ALL_COMPANIES_KEY:
+		total = sum(
+			frappe.db.count("Employee", {"company": c, "status": "Active"}) for c in companies
+		)
+		if total > EXPAND_ALL_LIMIT:
+			frappe.throw(
+				_(
+					"The selected companies have more than {0} active employees combined, too many to open at once. Find a person, or open teams one at a time."
+				).format(EXPAND_ALL_LIMIT),
+				title=_("Too Many Employees"),
+			)
+		seen: set[str] = set()
+		all_employees: list[frappe._dict] = []
+		primary = next(iter(sorted(companies)))
+		for c in sorted(companies):
+			for emp in get_employees(c):
+				if emp.name not in seen:
+					seen.add(emp.name)
+					all_employees.append(emp)
+		return get_nodes(primary, companies, all_employees)
+
 	if frappe.db.count("Employee", {"company": company, "status": "Active"}) > EXPAND_ALL_LIMIT:
 		frappe.throw(
 			_(
@@ -136,13 +235,35 @@ def get_all_nodes(company: str) -> list[dict]:
 
 @frappe.whitelist()
 def get_directory(company: str) -> list[dict]:
-	"""Everyone in the company, the top of the chart first"""
-	check_access(company)
-	employees = get_employees(
-		company, fields=[*NODE_FIELDS, "date_of_joining", "date_of_birth"], order_by="lft"
-	)
+	"""Everyone in the company (or all companies), the top of the chart first"""
+	companies = check_access(company)
+
+	if company == ALL_COMPANIES_KEY:
+		seen: set[str] = set()
+		all_employees: list[frappe._dict] = []
+		for c in sorted(companies):
+			for emp in get_employees(
+				c,
+				fields=[*NODE_FIELDS, "date_of_joining", "date_of_birth"],
+				order_by="lft",
+			):
+				if emp.name not in seen:
+					seen.add(emp.name)
+					all_employees.append(emp)
+		employees = all_employees
+	else:
+		employees = get_employees(
+			company, fields=[*NODE_FIELDS, "date_of_joining", "date_of_birth"], order_by="lft"
+		)
+
 	names = [employee.name for employee in employees]
-	leave_status = get_leave_status({name: company for name in names})
+	leave_status = get_leave_status(
+		{
+			emp.name: emp.company if hasattr(emp, "company") and emp.company
+			else (frappe.db.get_value("Employee", emp.name, "company") or company)
+			for emp in employees
+		}
+	)
 	can_email = get_email_access(names)
 	today = getdate()
 	# only whether someone joined recently, not the date
@@ -182,9 +303,34 @@ def is_anniversary(day: date | None, today: date) -> bool:
 
 @frappe.whitelist()
 def search_employees(company: str, txt: str = "") -> list[dict]:
-	"""Matches for "Find a person". With nothing typed, `lft` puts the top of the chart first."""
-	check_access(company)
+	"""Matches for "Find a person". With nothing typed, `lft` puts the top of the chart first.
+
+	When `company` is ``ALL_COMPANIES_KEY``, results are merged from all allowed companies.
+	"""
+	companies = check_access(company)
 	txt = txt[:SEARCH_TEXT_LIMIT]
+
+	if company == ALL_COMPANIES_KEY:
+		seen: set[str] = set()
+		results: list[frappe._dict] = []
+		for c in sorted(companies):
+			for emp in frappe.get_all(
+				"Employee",
+				filters={"company": c, "status": "Active"},
+				or_filters={"employee_name": ["like", f"%{txt}%"], "name": ["like", f"%{txt}%"]} if txt else None,
+				fields=["name", "employee_name", "image", "designation", "department.department_name as department"],
+				order_by="employee_name" if txt else "lft",
+				limit=SEARCH_LIMIT,
+			):
+				if emp.name not in seen:
+					seen.add(emp.name)
+					results.append(emp)
+				if len(results) >= SEARCH_LIMIT:
+					break
+			if len(results) >= SEARCH_LIMIT:
+				break
+		return results
+
 	return frappe.get_all(
 		"Employee",
 		filters={"company": company, "status": "Active"},
@@ -197,16 +343,27 @@ def search_employees(company: str, txt: str = "") -> list[dict]:
 
 @frappe.whitelist()
 def get_path(company: str, employee: str) -> list[str]:
-	"""Managers from the top of the chart down to `employee`"""
-	check_access(company)
+	"""Managers from the top of the chart down to `employee`.
+
+	When `company` is ``ALL_COMPANIES_KEY``, the path follows the chain across company boundaries.
+	"""
+	companies = check_access(company)
 	path = []
+	current = employee
 	# stop on a reporting loop rather than walk it forever
-	while employee and employee not in path:
-		found = get_employees(company, {"name": employee}, fields=["reports_to"])
+	while current and current not in path:
+		if company == ALL_COMPANIES_KEY:
+			# look up the employee's company and walk up regardless of which company each manager belongs to
+			emp_company = frappe.db.get_value("Employee", current, "company")
+			if not emp_company or emp_company not in companies:
+				break
+			found = get_employees(emp_company, {"name": current}, fields=["reports_to"])
+		else:
+			found = get_employees(company, {"name": current}, fields=["reports_to"])
 		if not found:
 			break
-		path.append(employee)
-		employee = found[0].reports_to
+		path.append(current)
+		current = found[0].reports_to
 
 	return path[::-1]
 
@@ -228,16 +385,22 @@ def get_employees(
 
 
 def get_nodes(company: str, companies: set[str], employees: list[frappe._dict]) -> list[frappe._dict]:
-	"""Cards for `employees`. `companies` are the ones the user may see."""
+	"""Cards for `employees`. `companies` are the ones the user may see.
+
+	Team-member counts and previews are gathered from every allowed company so that
+	cross-company reporting lines appear correctly in the all-companies view.
+	"""
 	if not employees:
 		return []
 
 	names = [employee.name for employee in employees]
-	teams = {}
-	for member in get_employees(
-		company, {"reports_to": ["in", names]}, fields=["name", "employee_name", "image", "reports_to"]
-	):
-		teams.setdefault(member.reports_to, []).append(member)
+	teams: dict[str, list] = {}
+	# gather direct reports from all allowed companies to capture cross-company lines
+	for c in sorted(companies):
+		for member in get_employees(
+			c, {"reports_to": ["in", names]}, fields=["name", "employee_name", "image", "reports_to"]
+		):
+			teams.setdefault(member.reports_to, []).append(member)
 
 	managers = get_managers({employee.reports_to for employee in employees} - {None, ""})
 	# only an active manager in a company the user may see shows more than their name

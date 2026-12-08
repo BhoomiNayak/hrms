@@ -15,6 +15,7 @@ from hrms.hr.doctype.holiday_list_assignment.test_holiday_list_assignment import
 	create_holiday_list_assignment,
 )
 from hrms.hr.page.organizational_chart.organizational_chart import (
+	ALL_COMPANIES_KEY,
 	get_all_nodes,
 	get_chart_context,
 	get_children,
@@ -328,3 +329,122 @@ class TestOrganizationalChart(HRMSTestSuite):
 			leave_status = {node.id: node.leave for node in get_children(self.company)}
 			self.assertEqual(leave_status[on_leave], {"half_day": False, "back_on": add_days(today, 3)})
 			self.assertEqual(leave_status[on_half_day], {"half_day": True, "back_on": None})
+
+	# ── Issue #1056: All Companies view ──────────────────────────────────────
+
+	def test_all_companies_key_in_context_when_multi_company(self):
+		"""get_chart_context prepends ALL_COMPANIES_KEY when user has access to >1 company."""
+		other = create_company("Test Org Chart Multi1").name
+		# HR user (Administrator) has access to all companies
+
+		context = get_chart_context()
+		self.assertIn(ALL_COMPANIES_KEY, context["companies"])
+		self.assertEqual(context["companies"][0], ALL_COMPANIES_KEY)
+		self.assertEqual(context["all_companies_key"], ALL_COMPANIES_KEY)
+
+	@HRMSTestSuite.change_settings("HR Settings", {"show_org_chart_to_all_employees": 1})
+	def test_all_companies_key_absent_for_single_company_employee(self):
+		"""get_chart_context does NOT include ALL_COMPANIES_KEY when user sees only one company."""
+		# create an employee whose user permission restricts them to self.company only
+		emp = make_employee("orgchart_singleco@mail.com", company=self.company)
+
+		frappe.set_user("orgchart_singleco@mail.com")
+		try:
+			context = get_chart_context()
+		finally:
+			frappe.set_user("Administrator")
+
+		self.assertNotIn(ALL_COMPANIES_KEY, context["companies"])
+		self.assertNotIn(ALL_COMPANIES_KEY, context.get("all_companies_key", ""))
+
+	def test_get_children_all_companies_roots(self):
+		"""With ALL_COMPANIES_KEY, root employees from both companies are returned."""
+		other = create_company("Test Org Chart Multi2").name
+		emp1 = make_employee("orgchart_multi_root1@mail.com", company=self.company)
+		emp2 = make_employee("orgchart_multi_root2@mail.com", company=other)
+
+		root_ids = {r.id for r in get_children(ALL_COMPANIES_KEY)}
+		self.assertIn(emp1, root_ids)
+		self.assertIn(emp2, root_ids)
+
+	def test_get_children_all_companies_cross_company_reports(self):
+		"""An employee in company B reporting to someone in company A appears under their manager."""
+		other = create_company("Test Org Chart Multi3").name
+		manager = make_employee("orgchart_xmgr@mail.com", company=self.company)
+		report = make_employee("orgchart_xrpt@mail.com", company=other, reports_to=manager)
+
+		# manager is a root in the all-companies chart
+		root_ids = {r.id for r in get_children(ALL_COMPANIES_KEY)}
+		self.assertIn(manager, root_ids)
+
+		# report appears under the manager
+		team_ids = {c.id for c in get_children(ALL_COMPANIES_KEY, parent=manager)}
+		self.assertIn(report, team_ids)
+
+	def test_get_children_all_companies_root_counts_cross_company_team(self):
+		"""Root card's `reports` count includes direct reports in other companies."""
+		other = create_company("Test Org Chart Multi4").name
+		manager = make_employee("orgchart_cnt_mgr@mail.com", company=self.company)
+		make_employee("orgchart_cnt_r1@mail.com", company=self.company, reports_to=manager)
+		make_employee("orgchart_cnt_r2@mail.com", company=other, reports_to=manager)
+
+		roots = {r.id: r for r in get_children(ALL_COMPANIES_KEY)}
+		self.assertEqual(roots[manager].reports, 2)
+
+	def test_check_access_all_companies_key_no_allowed_companies(self):
+		"""ALL_COMPANIES_KEY raises PermissionError when the user has no allowed companies."""
+		from hrms.hr.page.organizational_chart.organizational_chart import check_access
+
+		with patch(
+			"hrms.hr.page.organizational_chart.organizational_chart.get_allowed_companies",
+			return_value=[],
+		):
+			with patch(
+				"frappe.get_cached_doc",
+				return_value=frappe._dict(is_permitted=lambda: True),
+			):
+				with patch(
+					"frappe.get_cached_value",
+					return_value="System User",
+				):
+					self.assertRaises(frappe.PermissionError, check_access, ALL_COMPANIES_KEY)
+
+	def test_search_employees_all_companies(self):
+		"""search_employees with ALL_COMPANIES_KEY returns matches from all allowed companies."""
+		other = create_company("Test Org Chart Multi5").name
+		e1 = make_employee("orgchart_srch_a@mail.com", company=self.company)
+		e2 = make_employee("orgchart_srch_b@mail.com", company=other)
+
+		results = {r.name for r in search_employees(ALL_COMPANIES_KEY, "orgchart_srch_")}
+		self.assertIn(e1, results)
+		self.assertIn(e2, results)
+
+	def test_search_employees_all_companies_excludes_inactive(self):
+		"""search_employees with ALL_COMPANIES_KEY skips employees with status Left."""
+		other = create_company("Test Org Chart Multi6").name
+		active = make_employee("orgchart_srch_active@mail.com", company=other)
+		left = make_employee("orgchart_srch_left@mail.com", company=other)
+		frappe.db.set_value("Employee", left, "status", "Left")
+
+		results = {r.name for r in search_employees(ALL_COMPANIES_KEY, "orgchart_srch_")}
+		self.assertIn(active, results)
+		self.assertNotIn(left, results)
+
+	def test_get_path_all_companies_cross_company_chain(self):
+		"""get_path with ALL_COMPANIES_KEY resolves a chain that crosses company boundaries."""
+		other = create_company("Test Org Chart Multi7").name
+		root = make_employee("orgchart_path_root@mail.com", company=self.company)
+		mid = make_employee("orgchart_path_mid@mail.com", company=other, reports_to=root)
+		leaf = make_employee("orgchart_path_leaf@mail.com", company=self.company, reports_to=mid)
+
+		self.assertEqual(get_path(ALL_COMPANIES_KEY, leaf), [root, mid, leaf])
+
+	def test_get_all_nodes_all_companies(self):
+		"""get_all_nodes with ALL_COMPANIES_KEY returns every active employee across companies."""
+		other = create_company("Test Org Chart Multi8").name
+		e1 = make_employee("orgchart_allnodes_a@mail.com", company=self.company)
+		e2 = make_employee("orgchart_allnodes_b@mail.com", company=other)
+
+		node_ids = {n.id for n in get_all_nodes(ALL_COMPANIES_KEY)}
+		self.assertIn(e1, node_ids)
+		self.assertIn(e2, node_ids)

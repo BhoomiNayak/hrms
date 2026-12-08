@@ -203,6 +203,15 @@
    "read_only": 1
   },
   {
+   "default": "0",
+   "fieldname": "accrual_jv_created",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Accrual JV Created",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
    "fieldname": "accounting_dimensions_section",
    "fieldtype": "Section Break",
    "label": "Accounting Dimensions"

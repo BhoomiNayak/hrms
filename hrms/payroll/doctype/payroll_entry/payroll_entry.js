@@ -171,10 +171,43 @@ frappe.ui.form.on("Payroll Entry", {
 			frm.doc.salary_slips_submitted ||
 			(frm.doc.__onload && frm.doc.__onload.submitted_ss)
 		) {
-			frm.events.add_bank_entry_button(frm);
+			// Slips are submitted. Show "Create Journal Entry" if the JE hasn't been made yet,
+			// otherwise move on to the bank entry step.
+			if (!frm.doc.accrual_jv_created) {
+				frm.add_custom_button(
+					__("Create Journal Entry"),
+					function () {
+						frappe.confirm(
+							__(
+								"This will create the accrual Journal Entry for the submitted Salary Slips. Do you want to proceed?"
+							),
+							function () {
+								frm.call({
+									doc: frm.doc,
+									method: "make_accrual_journal_entry",
+									freeze: true,
+									freeze_message: __("Creating Journal Entry..."),
+									callback: function () {
+										frm.reload_doc();
+									},
+								});
+							},
+							function () {
+								if (frappe.dom.freeze_count) {
+									frappe.dom.unfreeze();
+								}
+							}
+						);
+					},
+					null,
+					"primary",
+				);
+			} else {
+				frm.events.add_bank_entry_button(frm);
+			}
 		} else if (frm.doc.salary_slips_created && frm.doc.status !== "Queued") {
 			frm.add_custom_button(
-				__("Submit Salary Slip"),
+				__("Submit Salary Slips"),
 				function () {
 					submit_salary_slip(frm);
 				},
@@ -439,12 +472,12 @@ frappe.ui.form.on("Payroll Entry", {
 	},
 });
 
-// Submit salary slips
+// Submit salary slips — Journal Entry is created separately afterwards
 
 const submit_salary_slip = function (frm) {
 	frappe.confirm(
 		__(
-			"This will submit Salary Slips and create accrual Journal Entry. Do you want to proceed?",
+			"This will submit Salary Slips. You can create the Journal Entry separately afterwards. Do you want to proceed?",
 		),
 		function () {
 			frappe.call({
@@ -452,7 +485,7 @@ const submit_salary_slip = function (frm) {
 				args: {},
 				doc: frm.doc,
 				freeze: true,
-				freeze_message: __("Submitting Salary Slips and creating Journal Entry..."),
+				freeze_message: __("Submitting Salary Slips..."),
 			});
 		},
 		function () {

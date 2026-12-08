@@ -909,6 +909,8 @@ class TestPayrollEntry(HRMSTestSuite):
 		payroll_entry.submit_salary_slips()
 		payroll_entry.reload()
 		self.assertEqual(payroll_entry.salary_slips_submitted, 1)
+		# JE is now a separate step
+		payroll_entry.make_accrual_journal_entry()
 		assert_salary_slips_accrued(self, payroll_entry)
 
 	def test_accrual_for_partially_manually_submitted_salary_slips(self):
@@ -917,6 +919,8 @@ class TestPayrollEntry(HRMSTestSuite):
 		frappe.get_doc("Salary Slip", salary_slip).submit()
 
 		payroll_entry.submit_salary_slips()
+		# JE is now a separate step
+		payroll_entry.make_accrual_journal_entry()
 		assert_salary_slips_accrued(self, payroll_entry)
 
 	@if_lending_app_installed
@@ -1502,6 +1506,117 @@ class TestPayrollEntry(HRMSTestSuite):
 		self.assertNotIn("Employee Grade", query_sql)
 		self.assertNotIn("Unknown Doctype", query_sql)
 
+	# ── Issue #818: Separate Submit Salary Slips / Create Journal Entry ───────
+
+	def test_submit_salary_slips_does_not_create_jv(self):
+		"""After submit_salary_slips, no accrual Journal Entry should exist yet."""
+		company = frappe.get_doc("Company", "_Test Company")
+		employee = frappe.db.get_value("Employee", {"company": "_Test Company"})
+		setup_salary_structure(employee, company)
+
+		dates = get_start_end_dates("Monthly", nowdate())
+		payroll_entry = get_payroll_entry(
+			start_date=dates.start_date,
+			end_date=dates.end_date,
+			payable_account=company.default_payroll_payable_account,
+			currency=company.default_currency,
+		)
+		payroll_entry.submit()
+		payroll_entry.submit_salary_slips()
+		payroll_entry.reload()
+
+		self.assertEqual(payroll_entry.salary_slips_submitted, 1)
+		self.assertEqual(payroll_entry.accrual_jv_created, 0)
+
+		# confirm no submitted JE exists yet
+		je_count = frappe.db.count(
+			"Journal Entry Account",
+			{"reference_type": "Payroll Entry", "reference_name": payroll_entry.name, "docstatus": 1},
+		)
+		self.assertEqual(je_count, 0)
+
+	def test_make_accrual_journal_entry_creates_jv(self):
+		"""make_accrual_journal_entry creates the JE and sets accrual_jv_created."""
+		company = frappe.get_doc("Company", "_Test Company")
+		employee = frappe.db.get_value("Employee", {"company": "_Test Company"})
+		setup_salary_structure(employee, company)
+
+		dates = get_start_end_dates("Monthly", nowdate())
+		payroll_entry = get_payroll_entry(
+			start_date=dates.start_date,
+			end_date=dates.end_date,
+			payable_account=company.default_payroll_payable_account,
+			currency=company.default_currency,
+		)
+		payroll_entry.submit()
+		payroll_entry.submit_salary_slips()
+		payroll_entry.make_accrual_journal_entry()
+		payroll_entry.reload()
+
+		self.assertEqual(payroll_entry.accrual_jv_created, 1)
+
+		je_count = frappe.db.count(
+			"Journal Entry Account",
+			{"reference_type": "Payroll Entry", "reference_name": payroll_entry.name, "docstatus": 1},
+		)
+		self.assertGreater(je_count, 0)
+
+	def test_make_accrual_journal_entry_raises_when_no_submitted_slips(self):
+		"""make_accrual_journal_entry raises ValidationError when no submitted slips exist."""
+		company = frappe.get_doc("Company", "_Test Company")
+		employee = frappe.db.get_value("Employee", {"company": "_Test Company"})
+		setup_salary_structure(employee, company)
+
+		dates = get_start_end_dates("Monthly", nowdate())
+		payroll_entry = get_payroll_entry(
+			start_date=dates.start_date,
+			end_date=dates.end_date,
+			payable_account=company.default_payroll_payable_account,
+			currency=company.default_currency,
+		)
+		payroll_entry.submit()
+		# do NOT call submit_salary_slips
+
+		self.assertRaises(frappe.ValidationError, payroll_entry.make_accrual_journal_entry)
+
+	def test_make_accrual_journal_entry_raises_on_duplicate(self):
+		"""Calling make_accrual_journal_entry a second time raises ValidationError."""
+		company = frappe.get_doc("Company", "_Test Company")
+		employee = frappe.db.get_value("Employee", {"company": "_Test Company"})
+		setup_salary_structure(employee, company)
+
+		dates = get_start_end_dates("Monthly", nowdate())
+		payroll_entry = get_payroll_entry(
+			start_date=dates.start_date,
+			end_date=dates.end_date,
+			payable_account=company.default_payroll_payable_account,
+			currency=company.default_currency,
+		)
+		payroll_entry.submit()
+		payroll_entry.submit_salary_slips()
+		payroll_entry.make_accrual_journal_entry()
+
+		# second call must raise
+		self.assertRaises(frappe.ValidationError, payroll_entry.make_accrual_journal_entry)
+
+	def test_individually_submitted_slips_can_still_trigger_jv(self):
+		"""Slips submitted outside the Payroll Entry allow JE creation via make_accrual_journal_entry."""
+		payroll_entry = make_payroll_entry_for_manual_submission()
+
+		# submit every slip manually, bypassing the "Submit Salary Slips" button
+		for slip_name in frappe.get_all("Salary Slip", {"payroll_entry": payroll_entry.name}, pluck="name"):
+			frappe.get_doc("Salary Slip", slip_name).submit()
+
+		# mark the entry as submitted (mimics the onload path the UI would trigger)
+		payroll_entry.db_set("salary_slips_submitted", 1)
+		payroll_entry.reload()
+
+		payroll_entry.make_accrual_journal_entry()
+		payroll_entry.reload()
+
+		self.assertEqual(payroll_entry.accrual_jv_created, 1)
+		assert_salary_slips_accrued(self, payroll_entry)
+
 
 def get_payroll_entry(**args):
 	args = frappe._dict(args)
@@ -1536,6 +1651,7 @@ def make_payroll_entry(**args):
 	payroll_entry.submit()
 	payroll_entry.submit_salary_slips()
 	if payroll_entry.get_sal_slip_list(ss_status=1):
+		payroll_entry.make_accrual_journal_entry()
 		payroll_entry.make_bank_entry()
 
 	return payroll_entry

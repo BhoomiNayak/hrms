@@ -73,6 +73,7 @@ class PayrollEntry(Document):
 		salary_slip_based_on_timesheet: DF.Check
 		salary_slips_created: DF.Check
 		salary_slips_submitted: DF.Check
+		accrual_jv_created: DF.Check
 		start_date: DF.Date
 		status: DF.Literal["Draft", "Submitted", "Cancelled", "Queued", "Failed"]
 		validate_attendance: DF.Check
@@ -184,6 +185,7 @@ class PayrollEntry(Document):
 		# reset flags & update status
 		self.db_set("salary_slips_created", 0)
 		self.db_set("salary_slips_submitted", 0)
+		self.db_set("accrual_jv_created", 0)
 		self.set_status(update=True, status="Cancelled")
 		self.db_set("error_message", "")
 
@@ -400,6 +402,43 @@ class PayrollEntry(Document):
 			)
 		else:
 			submit_salary_slips_for_employees(self, salary_slips, publish_progress=False)
+
+	@frappe.whitelist(methods=["POST"])
+	def make_accrual_journal_entry(self) -> None:
+		"""Create the accrual Journal Entry for already-submitted salary slips.
+
+		Separated from ``submit_salary_slips`` so users who submit slips individually
+		(outside the Payroll Entry) can still trigger the JE without re-running submission.
+
+		Raises ``frappe.ValidationError`` when:
+		- No submitted salary slips exist for this entry.
+		- The accrual JE has already been created.
+		"""
+		self.check_permission("write")
+
+		submitted_slips = self.get_sal_slip_list(ss_status=1, as_dict=True)
+		if not submitted_slips:
+			frappe.throw(
+				_(
+					"No submitted Salary Slips found for this Payroll Entry. "
+					"Submit the salary slips before creating the Journal Entry."
+				),
+				title=_("No Salary Slips"),
+			)
+
+		if frappe.db.get_value("Payroll Entry", self.name, "accrual_jv_created"):
+			frappe.throw(
+				_("The accrual Journal Entry has already been created for this Payroll Entry."),
+				title=_("Already Created"),
+			)
+
+		self.make_accrual_jv_entry(submitted_slips)
+		self.db_set("accrual_jv_created", 1)
+		frappe.msgprint(
+			_("Accrual Journal Entry created successfully."),
+			title=_("Success"),
+			indicator="green",
+		)
 
 	def email_salary_slip(self, submitted_ss):
 		if frappe.db.get_single_value("Payroll Settings", "email_salary_slip_to_employee"):
@@ -1876,7 +1915,8 @@ def submit_salary_slips_for_employees(payroll_entry, salary_slips, publish_progr
 				)
 
 		if submitted or manually_submitted:
-			payroll_entry.make_accrual_jv_entry(submitted + manually_submitted)
+			# Journal Entry creation is now a separate step triggered by "Create Journal Entry".
+			# Only send emails and mark the entry as submitted here.
 			payroll_entry.email_salary_slip(submitted)
 			payroll_entry.db_set({"salary_slips_submitted": 1, "status": "Submitted", "error_message": ""})
 
